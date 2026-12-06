@@ -102,6 +102,10 @@ static void cleanup(void)
 }
 
 #ifdef ANDROID
+#include <unistd.h> // chdir()
+
+int pd_main(int argc, const char **argv);
+
 // Android-specific globals
 static char g_data_path[512] = {0};
 static int g_initialized = 0;

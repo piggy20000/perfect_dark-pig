@@ -211,6 +211,10 @@ if (APPLE)
 elseif(ANDROID)
   # Android NDK enforces format-security as error, but our langGet() calls are safe
   add_compile_options(-Wno-format-security)
+  # newer NDK clang turns implicit declarations into hard errors; keep the old behaviour
+  add_compile_options($<$<COMPILE_LANGUAGE:C>:-Wno-error=implicit-function-declaration>)
+  add_compile_options($<$<COMPILE_LANGUAGE:C>:-Wno-error=int-conversion>)
+  add_compile_options($<$<COMPILE_LANGUAGE:C>:-Wno-error=incompatible-function-pointer-types>)
 elseif(NOT ANDROID)
   # This warning is not recognized by XCode/Clang for some reason, and also not by Android NDK clang.
   add_compile_options(-Wno-format-truncation)
