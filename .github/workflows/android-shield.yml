@@ -1,0 +1,49 @@
+name: Android APK (Shield)
+
+on:
+  push:
+    branches: [ "port", "shield-controller-fix" ]
+  workflow_dispatch:
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK and CMake
+        run: sdkmanager "ndk;27.2.12479018" "cmake;3.22.1" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Write signing config
+        working-directory: android
+        # fixed signing key for personal sideloading, so updates install over the previous version
+        run: |
+          echo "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" | base64 -d > shield-release.jks
+          cat > keystore.properties <<'EOF'
+          storeFile=shield-release.jks
+          storePassword=pdshield
+          keyAlias=pdshield
+          keyPassword=pdshield
+          EOF
+
+      - name: Build release APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: perfect-dark-shield-apk
+          path: android/app/build/outputs/apk/release/*.apk

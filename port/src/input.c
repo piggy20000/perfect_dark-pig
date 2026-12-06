@@ -74,6 +74,15 @@ static s32 connectedMask = 0;
 
 static s32 numJoysticks = 0;
 
+// skip system/virtual input devices (Shield remote, CEC, IP remotes, ...) when auto-assigning players
+#ifdef ANDROID
+static s32 skipVirtualDevices = 1;
+#else
+static s32 skipVirtualDevices = 0;
+#endif
+// if set, the first connected controller whose name contains this text becomes player 1
+static char preferredController[128] = "";
+
 #ifdef ANDROID
 static s32 useHIDAPI = 0; // Disable HIDAPI on Android due to receiver registration issues
 #else
@@ -316,6 +325,57 @@ static inline SDL_JoystickID inputControllerGetId(SDL_GameController *ctrl)
 	return SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(ctrl));
 }
 
+static s32 inputStrContainsNoCase(const char *hay, const char *needle)
+{
+	if (!hay || !needle || !needle[0]) {
+		return 0;
+	}
+	const size_t nlen = strlen(needle);
+	for (; *hay; ++hay) {
+		size_t i = 0;
+		while (i < nlen && hay[i] && tolower((u8)hay[i]) == tolower((u8)needle[i])) {
+			++i;
+		}
+		if (i == nlen) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+// returns 1 if the device at joystick index jidx looks like a system/virtual input device
+// (e.g. on Nvidia Shield: "virtual-search", "virtual-remote", "shield-ask-remote", HDMI-CEC, IP remote apps)
+static s32 inputIsVirtualDevice(const s32 jidx)
+{
+	const char *name = SDL_JoystickNameForIndex(jidx);
+	if (!name || !name[0]) {
+		return 0;
+	}
+	static const char *patterns[] = {
+		"virtual", "remote", "shield-ask", "ipcontrol", "upnp", "cec", "uinput", "-search", "keyboard", "mouse",
+	};
+	for (u32 i = 0; i < sizeof(patterns) / sizeof(patterns[0]); ++i) {
+		if (inputStrContainsNoCase(name, patterns[i])) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static inline s32 inputIsPreferredDevice(const s32 jidx)
+{
+	return preferredController[0] && inputStrContainsNoCase(SDL_JoystickNameForIndex(jidx), preferredController);
+}
+
+// save pd.ini right now; called when the app goes to the background, because on Android
+// the process is usually killed without a clean exit and the atexit() handler never runs
+void inputSaveConfigNow(void)
+{
+	inputSaveBinds();
+	configSave(CONFIG_PATH);
+	sysLogPrintf(LOG_NOTE, "input: saved config to %s", CONFIG_PATH);
+}
+
 static inline void inputInitController(const s32 cidx, const s32 jidx)
 {
 #if SDL_VERSION_ATLEAST(2, 0, 18)
@@ -441,7 +501,8 @@ static inline void inputInitAllControllers(void)
 	for (s32 cidx = 0; cidx < INPUT_MAX_CONTROLLERS; ++cidx) {
 		const s32 jidx = padsCfg[cidx].deviceIndex;
 		if (jidx >= 0 && jidx < numJoysticks) {
-			if (SDL_IsGameController(jidx) && inputControllerGetIndexByDeviceIndex(jidx) < 0) {
+			if (SDL_IsGameController(jidx) && inputControllerGetIndexByDeviceIndex(jidx) < 0
+					&& !(skipVirtualDevices && inputIsVirtualDevice(jidx))) {
 				// using the full assign function in case user sets same index for several players
 				if (inputTryController(cidx, jidx)) {
 					// success
@@ -454,8 +515,25 @@ static inline void inputInitAllControllers(void)
 	}
 
 	// now try autofilling the rest, starting with firstController
-	for (s32 jidx = 0; jidx < numJoysticks; ++jidx) {
-		if (SDL_IsGameController(jidx) && inputControllerGetIndexByDeviceIndex(jidx) < 0) {
+	// pass 0: preferred controller, pass 1: real controllers, pass 2: virtual/system devices
+	for (s32 pass = 0; pass < 3; ++pass) {
+		if (pass == 2 && skipVirtualDevices) {
+			break;
+		}
+		for (s32 jidx = 0; jidx < numJoysticks; ++jidx) {
+			if (!SDL_IsGameController(jidx) || inputControllerGetIndexByDeviceIndex(jidx) >= 0) {
+				continue;
+			}
+			const s32 isVirtual = inputIsVirtualDevice(jidx);
+			if (pass == 0 && (isVirtual || !inputIsPreferredDevice(jidx))) {
+				continue;
+			}
+			if (pass == 1 && isVirtual) {
+				continue;
+			}
+			if (pass == 2 && !isVirtual) {
+				continue;
+			}
 			for (s32 cidx = firstController; cidx < INPUT_MAX_CONTROLLERS; ++cidx) {
 				if (inputTryController(cidx, jidx)) {
 					break;
@@ -473,16 +551,45 @@ static inline void inputInitAllControllers(void)
 static int inputEventFilter(void *data, SDL_Event *event)
 {
 	switch (event->type) {
-		case SDL_CONTROLLERDEVICEADDED:
+		case SDL_CONTROLLERDEVICEADDED: {
+			const s32 jidx = event->cdevice.which;
+			numJoysticks = SDL_NumJoysticks();
+			if (inputControllerGetIndexByDeviceIndex(jidx) >= 0) {
+				break; // already assigned
+			}
+			const s32 isVirtual = inputIsVirtualDevice(jidx);
+			if (isVirtual && skipVirtualDevices) {
+				break;
+			}
+			s32 slot = -1;
 			for (s32 i = firstController; i < INPUT_MAX_CONTROLLERS; ++i) {
 				if (!pads[i]) {
-					pads[i] = SDL_GameControllerOpen(event->cdevice.which);
-					if (pads[i]) {
-						inputInitController(i, event->cdevice.which);
-					}
+					slot = i;
 					break;
 				}
 			}
+			if (slot < 0 && !isVirtual) {
+				// no free slot: take over the first slot that holds a virtual device
+				for (s32 i = firstController; i < INPUT_MAX_CONTROLLERS; ++i) {
+					if (pads[i] && padsCfg[i].deviceIndex >= 0 && inputIsVirtualDevice(padsCfg[i].deviceIndex)) {
+						inputCloseController(i);
+						slot = i;
+						break;
+					}
+				}
+			}
+			if (slot >= 0) {
+				pads[slot] = SDL_GameControllerOpen(jidx);
+				if (pads[slot]) {
+					inputInitController(slot, jidx);
+				}
+			}
+			break;
+		}
+
+		case SDL_APP_WILLENTERBACKGROUND:
+		case SDL_APP_TERMINATING:
+			inputSaveConfigNow();
 			break;
 
 		case SDL_CONTROLLERDEVICEREMOVED: {
@@ -1134,7 +1241,11 @@ s32 inputAssignController(s32 cidx, s32 id)
 	}
 
 	pads[cidx] = newpad;
-	inputInitController(cidx, id);
+	// store the device index (not the instance id), since that is what ControllerIndex in pd.ini means
+	inputInitController(cidx, jidx);
+
+	// remember the choice right away
+	inputSaveConfigNow();
 
 	return 1;
 }
@@ -1521,6 +1632,8 @@ PD_CONSTRUCTOR static void inputConfigInit(void)
 	configRegisterInt("Input.FirstGamepadNum", &firstController, 0, 3);
 	configRegisterInt("Input.UseHIDAPI", &useHIDAPI, 0, 1);
 	configRegisterInt("Input.UseRawInput", &useRawInput, 0, 1);
+	configRegisterInt("Input.SkipVirtualDevices", &skipVirtualDevices, 0, 1);
+	configRegisterString("Input.PreferredController", preferredController, sizeof(preferredController));
 
 	char secname[] = "Input.Player1.Binds";
 	char keyname[256] = { 0 };

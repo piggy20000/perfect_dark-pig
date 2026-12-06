@@ -238,6 +238,9 @@ void inputUpdate(void);
 // call this before configSave()
 void inputSaveBinds(void);
 
+// write pd.ini immediately (binds + all settings)
+void inputSaveConfigNow(void);
+
 // reset given player's binds to either PC or N64 defaults
 void inputSetDefaultKeyBinds(s32 cidx, s32 n64mode);
 
